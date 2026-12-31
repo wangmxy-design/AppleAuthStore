@@ -1123,7 +1123,7 @@ fuxi_ani_dns_should_try_public_fallback(size_t sys_good_count, bool has_fake_ip,
  * ============================================================================ */
 #define FUXI_ANI_PLATFORM_PATH        "/private/var/db/unixnu-auth/adi_platform.txt"
 #define FUXI_ANI_PLATFORM_MAX_BYTES   64LL
-#define FUXI_ANI_PROV_CLIENT_INFO_MAC "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_PROV_CLIENT_INFO_MAC "<Mac17,11> <Mac OS X;27.3;26C5035r> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define FUXI_ANI_PROV_CLIENT_INFO_IOS "<iPhone18,3> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 
 typedef enum {

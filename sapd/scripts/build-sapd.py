@@ -34,7 +34,7 @@ for arg in "$@"; do
     escaped=$(printf "%s" "$arg" | sed "s/'/'\\\\''/g")
     out="$out '$escaped'"
 done
-eval "exec xcrun clang -target arm64-apple-ios17.0 -isysroot \\"$IOS_SDK\\" $out"
+eval "exec xcrun clang -target arm64-apple-macos15.0 -isysroot \\"$IOS_SDK\\" $out"
 """
 
 
@@ -256,7 +256,7 @@ def main():
         if not p.is_file():
             raise SystemExit(f'Missing {p}')
 
-    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
     lib_path, inc_dir = ensure_unicorn_archive(args.cache_dir.expanduser().resolve(), sdk)
 
     out = args.output.expanduser().resolve()
@@ -266,7 +266,7 @@ def main():
         nac_obj = Path(obj_td) / 'absinthe_nac.o'
         subprocess.run([
             'xcrun', 'clang',
-            '-target', 'arm64-apple-ios17.0',
+            '-target', 'arm64-apple-macos15.0',
             '-isysroot', sdk,
             '-std=c11', '-O2', '-g0',
             '-Wall', '-Wextra', '-Werror',
@@ -278,7 +278,7 @@ def main():
         ], check=True)
         subprocess.run([
             'xcrun', 'clang++',
-            '-target', 'arm64-apple-ios17.0',
+            '-target', 'arm64-apple-macos15.0',
             '-isysroot', sdk,
             '-std=c++17', '-O2', '-g0', '-fobjc-arc',
             '-Wall', '-Wextra',

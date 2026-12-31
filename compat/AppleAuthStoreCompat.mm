@@ -1,3 +1,5 @@
+#include <ifaddrs.h>
+#include <net/if_dl.h>
 // SPDX-License-Identifier: MIT
 // Unified iOS 27 Apple ID / iCloud / APNs / Activation / Keychain / App Store /
 // FairPlay / Installd / Passd / NEHelper compatibility interpose library.
@@ -34,6 +36,8 @@
 #include "../anisetted/anisetted_http.h"
 #include "compat_policy.h"
 #include "fp_dead_xpc.h"
+
+static id rw_dict_get_key_ci(NSDictionary *dict, NSString *key);
 
 #ifndef DYLD_INTERPOSE
 #define DYLD_INTERPOSE(_replacement, _replacee) \
@@ -85,6 +89,7 @@ static char g_proc[64] = "unknown";
 static NSString *g_storefront = nil;
 static bool g_is_appstore = false;
 static bool g_is_appstored = false;
+static bool g_is_appstoreagent = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
@@ -115,6 +120,50 @@ static volatile int g_store_req_done = 0;
 static volatile int g_ams_ani_done = 0;
 static volatile int g_ams_kb_done = 0;
 static volatile int g_ani_url_sandbox_denied = 0;
+
+/*
+ * Store identity/UA alignment (ported from AppleAuthStore PR #13).
+ * The same persistent 12-hex store_guid is used by Store ADI and kbsync.
+ * Optional dt/ua bits make AMS/SS report the SAP-200 dt:1 session and add the
+ * MacAppStore UA plus GSA local-user header to accountsd's auth request,
+ * matching the known-good MacAppStore sign-in flow.
+ */
+#define RW_STORE_ALIGN_GUID 0x1
+#define RW_STORE_ALIGN_DT   0x2
+#define RW_STORE_ALIGN_UA   0x4
+#define RW_STORE_ALIGN_NOACD_GUID 0x100
+#define RW_STORE_ALIGN_NOACD_DT   0x200
+#define RW_STORE_ALIGN_NOACD_UA   0x400
+static NSString *const kRwMacStoreUA =
+    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
+/*
+ * buyProduct refuses an app whose Mac version requires a newer macOS than the
+ * one named in the User-Agent.  Keep the 13.1 UA above for sign-in/token
+ * alignment, but name macOS 26.6 on purchase requests so the App Store allows
+ * Xcode on this macOS 27.3 system (ported from the earlier iAuth workaround).
+ */
+static NSString *const kRwMacStoreBuyUA =
+    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 26.6; 25F84) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
+static int rw_store_align_mode(void);
+static NSString *rw_store_align_guid(void);
+static id rw_store_aligned_request(id req);
+static bool rw_get_cached_gsa_identity(NSString *__autoreleasing *ciOut,
+    NSString *__autoreleasing *didOut, NSString *__autoreleasing *luOut);
+
+static inline bool
+rw_store_align_effective(int bit)
+{
+	int mode = rw_store_align_mode();
+	if ((mode & bit) == 0) {
+		return false;
+	}
+	if (g_is_accountsd) {
+		if (bit == RW_STORE_ALIGN_GUID && (mode & RW_STORE_ALIGN_NOACD_GUID) != 0) return false;
+		if (bit == RW_STORE_ALIGN_DT && (mode & RW_STORE_ALIGN_NOACD_DT) != 0) return false;
+		if (bit == RW_STORE_ALIGN_UA && (mode & RW_STORE_ALIGN_NOACD_UA) != 0) return false;
+	}
+	return true;
+}
 
 /* BEGIN RW_V54_AUTH_LOGIC */
 typedef enum {
@@ -4959,6 +5008,9 @@ static id (*orig_ss_fp_devtype)(id, SEL);
 static id
 hook_ss_fp_devtype(id self, SEL _cmd)
 {
+	if (rw_store_align_effective(RW_STORE_ALIGN_DT)) {
+		return @"dt:1";
+	}
 	if (!rw_fp_can_probe_native()) {
 		return nil;
 	}
@@ -5691,6 +5743,9 @@ static id (*orig_fp_devtype)(id, SEL);
 static id
 hook_fp_devtype(id self, SEL _cmd)
 {
+	if (rw_store_align_effective(RW_STORE_ALIGN_DT)) {
+		return @"dt:1";
+	}
 	/*
 	 * Return nil on non-SEP boards (matching hook_fp_devtype_accountsd and
 	 * hook_fp_devtype_nil_only) to avoid FairPlay -42184 without polluting
@@ -5714,6 +5769,9 @@ hook_fp_devtype_accountsd(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
+	if (rw_store_align_effective(RW_STORE_ALIGN_DT)) {
+		return @"dt:1";
+	}
 	return nil;
 }
 
@@ -5859,6 +5917,7 @@ hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
 }
 
 static NSString *rw_anisette_configured_url(void);
+static NSString *rw_store_align_guid(void);
 static void rw_dd_capture_purchase_bag(id bag);
 
 static id (*orig_ams_encode_purchase)(id, SEL);
@@ -6014,6 +6073,36 @@ static NSString *rw_anisette_configured_url(void);
  * Preserves all AMSURLRequestEncoder headers (X-Apple-AMD*, X-Apple-ActionSignature, X-Apple-GS-Token,
  * x-apple-age-area-compliance-id), cookies, and HTTP body verbatim on a mutableCopy.
  */
+/*
+ * Privacy-safe request diagnostics: header-name presence bitmask only (never values).
+ */
+static const char *const kRwDiagHdrNames[] = {
+	"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU",
+	"X-Apple-AMD", "X-Apple-AMD-M", "X-Apple-AMD-RINFO",
+	"X-Apple-Client-Info", "X-Apple-Client-App-Name", "X-Guid",
+	"X-MMe-Client-Info", "X-Mme-Device-Id",
+	"X-Apple-TA-Device", "X-Apple-TA-OS-Version",
+	"X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale",
+	"X-Apple-GS-Token", "X-Apple-ActionSignature", "X-Apple-Store-Front",
+	"X-Dsid", "X-Token", "X-Apple-I-SRL-NO", "Cookie",
+};
+
+static uint32_t
+rw_req_diag_hdr_mask(NSURLRequest *req)
+{
+	uint32_t mask = 0u;
+	if (req == nil) {
+		return 0u;
+	}
+	for (size_t i = 0u; i < sizeof(kRwDiagHdrNames) / sizeof(kRwDiagHdrNames[0]); i++) {
+		NSString *name = [NSString stringWithUTF8String:kRwDiagHdrNames[i]];
+		if (name != nil && [req valueForHTTPHeaderField:name].length > 0u) {
+			mask |= (1u << i);
+		}
+	}
+	return mask;
+}
+
 static volatile int g_auth_native_log_cnt = 0;
 
 static id
@@ -6056,9 +6145,20 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		mreq.URL = newURL;
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
-			rw_log("unixnu_auth[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
+		bool ua_align = rw_store_align_effective(RW_STORE_ALIGN_UA);
+		if (ua_align) {
+			[mreq setValue:kRwMacStoreUA forHTTPHeaderField:@"User-Agent"];
+			NSString *lu = nil;
+			if (rw_get_cached_gsa_identity(NULL, NULL, &lu) && lu.length > 0u) {
+				[mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+			}
+		}
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 8 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			bool has_lu = ([mreq valueForHTTPHeaderField:@"X-Apple-I-MD-LU"].length > 0u);
+			uint32_t hm = rw_req_diag_hdr_mask(mreq);
+			rw_log("unixnu_auth[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast ua_mac=%d lu=%d hdrs=0x%x\n",
+			    ua_align ? 1 : 0, has_lu ? 1 : 0, hm);
 		}
 		return mreq;
 	}
@@ -6077,6 +6177,53 @@ rw_rewrite_accountsd_auth_request(id req)
 	return req;
 }
 
+/*
+ * Request-level buyProduct alignment for every store process (PR #13).
+ * Post-auth/post-dialog retries do not re-enter AMSPurchaseRequestEncoder.
+ */
+static id
+rw_store_aligned_request(id req)
+{
+	if (!g_is_store_proc || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
+		return req;
+	}
+	if (!(rw_store_align_effective(RW_STORE_ALIGN_UA))) {
+		return req;
+	}
+	NSURLRequest *urlReq = (NSURLRequest *)req;
+	NSURL *u = urlReq.URL;
+	NSString *method = urlReq.HTTPMethod;
+	NSString *host = u.host.lowercaseString;
+	NSString *path = u.path;
+	if (u == nil || method == nil || host == nil || path == nil) {
+		return req;
+	}
+	if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) {
+		return req;
+	}
+	bool buyHost = [host isEqualToString:@"buy.itunes.apple.com"] ||
+	    (host.length > 21u && [host hasSuffix:@"-buy.itunes.apple.com"]);
+	bool buyPath = [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
+	    [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"];
+	if (!buyHost || !buyPath) {
+		return req;
+	}
+	NSMutableURLRequest *mreq = [urlReq mutableCopy];
+	if (mreq == nil) {
+		return req;
+	}
+	[mreq setValue:kRwMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];
+	[mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];
+	[mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
+	static uint32_t buy_align_log_cnt = 0;
+	if (__atomic_fetch_add(&buy_align_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		uint32_t hm = rw_req_diag_hdr_mask(mreq);
+		rw_log("unixnu_auth[%s]: buyProduct request aligned to MacAppStore (dt:1), thinning headers stripped hdrs=0x%x\n",
+		    g_proc, hm);
+	}
+	return mreq;
+}
+
 static void rw_dd_capture_request_headers(id req);
 static void rw_dd_capture_response_cookies(id result);
 
@@ -6092,11 +6239,18 @@ rw_prepare_ams_sess_args(id req, id h2, id __autoreleasing *effReqOut, id __auto
 		*effReqOut = rw_rewrite_accountsd_auth_request(req);
 		return;
 	}
+	if (g_is_store_proc) {
+		id aligned = rw_store_aligned_request(req);
+		if (aligned != nil) {
+			req = aligned;
+			*effReqOut = aligned;
+		}
+	}
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
 	bool want_dd_cap = false;
-	if (g_is_appstored) {
+	if (g_is_appstored || g_is_appstoreagent) {
 		rw_dd_capture_request_headers(req);
 		NSString *host = u.host;
 		if (host != nil && rw_dd_cookie_host_allowed(host.UTF8String)) {
@@ -6459,6 +6613,72 @@ hook_ams_should_enable_rp(id self, SEL _cmd, id task)
 	return orig_ams_should_enable_rp != NULL ? orig_ams_should_enable_rp(self, _cmd, task) : nil;
 }
 
+
+static NSString *(*orig_ams_device_guid)(id, SEL);
+static NSString *hook_ams_device_guid(id self, SEL _cmd) {
+	if (rw_store_align_effective(RW_STORE_ALIGN_GUID)) {
+		NSString *aligned = rw_store_align_guid();
+		if (aligned.length == 12u) return aligned;
+	}
+	NSString *orig = orig_ams_device_guid != NULL ? orig_ams_device_guid(self, _cmd) : nil;
+	if ([orig isKindOfClass:[NSString class]] && orig.length >= 12) return orig;
+	static NSString *cachedGuid = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		struct ifaddrs *ifap = NULL;
+		if (getifaddrs(&ifap) == 0 && ifap != NULL) {
+			for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+				if (ifa->ifa_name == NULL || strcmp(ifa->ifa_name, "en0") != 0) continue;
+				if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_LINK) continue;
+				const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)ifa->ifa_addr;
+				if (sdl->sdl_alen == 6) {
+					const uint8_t *m = (const uint8_t *)LLADDR(sdl);
+					if (m[0] || m[1] || m[2] || m[3] || m[4] || m[5]) {
+						cachedGuid = [NSString stringWithFormat:@"%02X%02X%02X%02X%02X%02X", m[0], m[1], m[2], m[3], m[4], m[5]];
+						break;
+					}
+				}
+			}
+			freeifaddrs(ifap);
+		}
+		if (cachedGuid == nil) {
+			NSData *sd = [NSData dataWithContentsOfFile:@"/private/var/db/unixnu-auth/adi/state.json"];
+			if (sd != nil) {
+				NSDictionary *j = [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil];
+				NSString *hw = [j isKindOfClass:[NSDictionary class]] ? j[@"hw_hex"] : nil;
+				if ([hw isKindOfClass:[NSString class]] && hw.length >= 12) cachedGuid = [[hw substringToIndex:12] uppercaseString];
+			}
+		}
+	});
+	return cachedGuid;
+}
+
+static id (*orig_ams_unique_dev_id)(id, SEL);
+static id
+hook_ams_unique_dev_id(id self, SEL _cmd)
+{
+	if (rw_store_align_effective(RW_STORE_ALIGN_GUID)) {
+		NSString *aligned = rw_store_align_guid();
+		if (aligned.length == 12u) {
+			return aligned;
+		}
+	}
+	return orig_ams_unique_dev_id != NULL ? orig_ams_unique_dev_id(self, _cmd) : nil;
+}
+
+static id (*orig_ss_unique_dev_id)(id, SEL);
+static id
+hook_ss_unique_dev_id(id self, SEL _cmd)
+{
+	if (rw_store_align_effective(RW_STORE_ALIGN_GUID)) {
+		NSString *aligned = rw_store_align_guid();
+		if (aligned.length == 12u) {
+			return aligned;
+		}
+	}
+	return orig_ss_unique_dev_id != NULL ? orig_ss_unique_dev_id(self, _cmd) : nil;
+}
+
 static void
 install_store_hooks(void)
 {
@@ -6472,6 +6692,7 @@ install_store_hooks(void)
 	static bool done_asd = false;
 	static bool done_req = false;
 	static bool done_shim = false;
+	static bool done_align = false;
 
 	if (g_is_accountsd && !done_acd) {
 		if (rw_hook_method("ACDDatabaseConnection", "managedObjectContext", false,
@@ -6530,6 +6751,33 @@ install_store_hooks(void)
 			__atomic_store_n(&g_store_req_done, 1, __ATOMIC_RELEASE);
 		}
 	}
+	/*
+	 * Store GUID alignment (ported from AppleAuthStore PR #13):
+	 * The persistent 12-hex store_guid is what kbsync/FairPlay use.  Returning
+	 * the system's 40-hex device GUID from AMSDevice/SSDevice makes the store
+	 * account verification and later buyProduct requests inconsistent with the
+	 * Store ADI signatures.  accountsd must be covered too: it performs the
+	 * AMSVerifyCredentialsTask that failed with HTTP 400 / AMSErrorDomain 301.
+	 */
+	if (!done_align &&
+	    (objc_getClass("AMSDevice") != Nil || objc_getClass("SSDevice") != Nil)) {
+		int cnt = 0;
+		if (g_is_accountsd) {
+			cnt += rw_hook_method("AMSDevice", "deviceGUID", true,
+			    (IMP)hook_ams_device_guid, (IMP *)&orig_ams_device_guid) ? 1 : 0;
+		}
+		cnt += rw_hook_method("AMSDevice", "uniqueDeviceId", true,
+		    (IMP)hook_ams_unique_dev_id, (IMP *)&orig_ams_unique_dev_id) ? 1 : 0;
+		cnt += rw_hook_method("SSDevice", "uniqueDeviceIdentifier", false,
+		    (IMP)hook_ss_unique_dev_id, (IMP *)&orig_ss_unique_dev_id) ? 1 : 0;
+		if (cnt > 0) {
+			done_align = true;
+			rw_record_boot_hooks(RW_GRP_AMS, cnt);
+			if (g_store_verbose) {
+				rw_log("unixnu_auth[%s]: store GUID alignment hooks installed (%d)\n", g_proc, cnt);
+			}
+		}
+	}
 	if (!g_is_accountsd && !done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
 		int cnt = 0;
 		cnt += rw_hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
@@ -6551,6 +6799,7 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSMediaTokenServiceStore", "retrieveToken", false, (IMP)hook_token_store_retrieve, (IMP *)&orig_token_store_retrieve) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
+		cnt += rw_hook_method("AMSDevice", "deviceGUID", true, (IMP)hook_ams_device_guid, (IMP *)&orig_ams_device_guid) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
 			__atomic_store_n(&g_store_ams_done, 1, __ATOMIC_RELEASE);
@@ -8746,6 +8995,178 @@ rw_anisette_loopback_req(NSString *method, NSString *pathSuffix, NSString *conte
 	return respData;
 }
 
+/*
+ * Store GUID / dt:1 / UA alignment (ported from AppleAuthStore PR #13).
+ * anisetted exposes its persistent 12-hex store_guid via loopback /health.
+ * Modes come from /private/var/db/unixnu-auth/store_align.txt when present,
+ * otherwise from anisetted's store_align field (default: guid only).
+ *   guid -> AMSDevice/SSDevice identifiers match kbsync/Store ADI;
+ *   dt   -> AMS/SS FairPlay device type reports dt:1 (SAP-200);
+ *   ua   -> accountsd auth and buyProduct use MacAppStore UA + GSA LU.
+ */
+static pthread_mutex_t g_store_align_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_store_align_mode_cache = -1;
+static NSString *g_store_align_guid_cache = nil;
+static bool g_store_align_logged = false;
+static int64_t g_store_align_next_retry_ms = 0;
+
+static int64_t
+rw_store_align_now_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+	}
+	return (int64_t)time(NULL) * 1000LL;
+}
+
+static int
+rw_store_align_parse_mode(NSString *s)
+{
+	if (![s isKindOfClass:[NSString class]] || s.length == 0u) {
+		return 0;
+	}
+	NSArray<NSString *> *parts = [s.lowercaseString componentsSeparatedByString:@","];
+	int mode = 0;
+	for (NSString *raw in parts) {
+		NSString *t = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+		if (t.length == 0u) continue;
+		if ([t isEqualToString:@"none"]) {
+			return 0;
+		} else if ([t isEqualToString:@"guid"]) {
+			mode |= RW_STORE_ALIGN_GUID;
+		} else if ([t isEqualToString:@"dt"]) {
+			mode |= RW_STORE_ALIGN_DT;
+		} else if ([t isEqualToString:@"ua"]) {
+			mode |= RW_STORE_ALIGN_UA;
+		} else if ([t isEqualToString:@"noacd"]) {
+			mode |= RW_STORE_ALIGN_NOACD_GUID | RW_STORE_ALIGN_NOACD_DT | RW_STORE_ALIGN_NOACD_UA;
+		} else if ([t isEqualToString:@"noacd_guid"]) {
+			mode |= RW_STORE_ALIGN_NOACD_GUID;
+		} else if ([t isEqualToString:@"noacd_dt"]) {
+			mode |= RW_STORE_ALIGN_NOACD_DT;
+		} else if ([t isEqualToString:@"noacd_ua"]) {
+			mode |= RW_STORE_ALIGN_NOACD_UA;
+		}
+	}
+	return mode;
+}
+
+static void
+rw_store_align_record(NSString *guid, int mode)
+{
+	NSString *upper = (guid.length == 12u) ? [guid uppercaseString] : nil;
+	pthread_mutex_lock(&g_store_align_mu);
+	if (upper != nil) {
+		g_store_align_guid_cache = [upper copy];
+	}
+	g_store_align_mode_cache = mode;
+	bool do_log = !g_store_align_logged;
+	g_store_align_logged = true;
+	NSUInteger glen = g_store_align_guid_cache.length;
+	pthread_mutex_unlock(&g_store_align_mu);
+	if (do_log) {
+		rw_log("unixnu_auth[%s]: store alignment mode=0x%x guid_len=%lu\n",
+		    g_proc, mode, (unsigned long)glen);
+	}
+}
+
+static int
+rw_store_align_mode(void)
+{
+	pthread_mutex_lock(&g_store_align_mu);
+	int cached = g_store_align_mode_cache;
+	int64_t next_retry = g_store_align_next_retry_ms;
+	pthread_mutex_unlock(&g_store_align_mu);
+	if (cached >= 0) {
+		return cached;
+	}
+	if (t_in_anisette_fetch > 0) {
+		return 0;
+	}
+	int64_t now = rw_store_align_now_ms();
+	if (next_retry > 0 && now < next_retry) {
+		return 0;
+	}
+	pthread_mutex_lock(&g_store_align_mu);
+	if (g_store_align_mode_cache >= 0) {
+		cached = g_store_align_mode_cache;
+		pthread_mutex_unlock(&g_store_align_mu);
+		return cached;
+	}
+	/* Throttle failed lookups so a sandboxed/absent anisetted cannot stall AMS repeatedly. */
+	g_store_align_next_retry_ms = now + 3000LL;
+	pthread_mutex_unlock(&g_store_align_mu);
+
+	NSString *baseStr = rw_anisette_configured_url();
+	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
+	for (int attempt = 0; attempt < 10; attempt++) {
+		NSString *guid = nil;
+		NSString *align = nil;
+		bool got_health = false;
+		if (loopback) {
+			long st = 0;
+			NSData *resp = rw_anisette_loopback_req(@"GET", @"/health", nil, nil, &st);
+			if (st == 200 && resp.length > 0u) {
+				id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+				if ([obj isKindOfClass:[NSDictionary class]]) {
+					got_health = true;
+					id sg = ((NSDictionary *)obj)[@"store_guid"];
+					id sa = ((NSDictionary *)obj)[@"store_align"];
+					if ([sg isKindOfClass:[NSString class]] && [(NSString *)sg length] == 12u) {
+						guid = (NSString *)sg;
+					}
+					if ([sa isKindOfClass:[NSString class]]) {
+						align = (NSString *)sa;
+					}
+				}
+			}
+		}
+		if (guid == nil) {
+			NSData *d = [NSData dataWithContentsOfFile:@"/private/var/db/unixnu-auth/adi/state.json"];
+			if (d.length > 0u) {
+				id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+				if ([obj isKindOfClass:[NSDictionary class]]) {
+					id sg = ((NSDictionary *)obj)[@"store_guid"];
+					if ([sg isKindOfClass:[NSString class]] && [(NSString *)sg length] == 12u) {
+						guid = (NSString *)sg;
+					}
+				}
+			}
+		}
+		/* Local override avoids needing another anisetted build for dt/ua experiments. */
+		NSData *md = [NSData dataWithContentsOfFile:@"/private/var/db/unixnu-auth/store_align.txt"];
+		if (md.length > 0u) {
+			NSString *ms = [[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding];
+			if (ms.length > 0u) {
+				align = ms;
+			}
+		}
+		if (guid.length == 12u) {
+			int mode = (align != nil)
+			    ? rw_store_align_parse_mode(align)
+			    : RW_STORE_ALIGN_GUID;
+			rw_store_align_record(guid, mode);
+			return mode;
+		}
+		if (got_health) {
+			break;
+		}
+		usleep(100000);
+	}
+	return 0;
+}
+
+static NSString *
+rw_store_align_guid(void)
+{
+	(void)rw_store_align_mode();
+	pthread_mutex_lock(&g_store_align_mu);
+	NSString *g = [g_store_align_guid_cache copy];
+	pthread_mutex_unlock(&g_store_align_mu);
+	return g;
+}
+
 static uint32_t g_md_unprov_log_cnt = 0;
 
 static NSDictionary *
@@ -9311,6 +9732,7 @@ static pthread_mutex_t g_gsa_id_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_gsa_cached_ci = nil;
 static NSString *g_gsa_cached_did = nil;
 static NSString *g_gsa_cached_lu = nil;
+static NSString *g_gsa_cached_srl = nil;
 static pthread_mutex_t g_gsa_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_renew_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_gsa_diag_lines = 0;
@@ -9464,6 +9886,7 @@ rw_get_cached_gsa_identity(NSString *__autoreleasing *ciOut, NSString *__autorel
 	id ciObj = hdrs[@"X-Redwood-GSA-Client-Info"];
 	id didObj = hdrs[@"X-Redwood-GSA-Device-Id"];
 	id luObj = hdrs[@"X-Apple-I-MD-LU"];
+	id srlObj = hdrs[@"X-Apple-I-SRL-NO"];
 	if (![ciObj isKindOfClass:[NSString class]] || [(NSString *)ciObj length] == 0 ||
 	    ![didObj isKindOfClass:[NSString class]] || [(NSString *)didObj length] == 0) {
 		return false;
@@ -9472,16 +9895,28 @@ rw_get_cached_gsa_identity(NSString *__autoreleasing *ciOut, NSString *__autorel
 	NSString *didStr = [(NSString *)didObj copy];
 	NSString *luStr = ([luObj isKindOfClass:[NSString class]] && [(NSString *)luObj length] > 0)
 	    ? [(NSString *)luObj copy] : nil;
+	NSString *srlStr = ([srlObj isKindOfClass:[NSString class]] && [(NSString *)srlObj length] > 0)
+	    ? [(NSString *)srlObj copy] : nil;
 	pthread_mutex_lock(&g_gsa_id_mu);
 	g_gsa_cached_ci = ciStr;
 	g_gsa_cached_did = didStr;
 	g_gsa_cached_lu = luStr;
+	g_gsa_cached_srl = srlStr;
 	pthread_mutex_unlock(&g_gsa_id_mu);
 	__atomic_store_n(&g_gsa_id_cache_ts_ms, now_ms, __ATOMIC_RELEASE);
 	if (ciOut != NULL) *ciOut = ciStr;
 	if (didOut != NULL) *didOut = didStr;
 	if (luOut != NULL) *luOut = luStr;
 	return true;
+}
+
+static NSString *
+rw_copy_cached_gsa_serial(void)
+{
+	pthread_mutex_lock(&g_gsa_id_mu);
+	NSString *srl = [g_gsa_cached_srl copy];
+	pthread_mutex_unlock(&g_gsa_id_mu);
+	return srl;
 }
 
 static bool
@@ -9498,6 +9933,7 @@ rw_url_wants_aligned_identity(const char *url)
 }
 
 static uint32_t g_icloud_align_log_cnt = 0u;
+static uint32_t g_tok_exch_log_cnt = 0u;
 
 static void
 rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, const char *hook_name)
@@ -9513,10 +9949,12 @@ rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, con
 	NSString *gsaCi = nil;
 	NSString *gsaDevId = nil;
 	NSString *gsaLu = nil;
+	NSString *gsaSr = nil;
 	if (hdrs != nil) {
 		id ciObj = hdrs[@"X-Redwood-GSA-Client-Info"];
 		id didObj = hdrs[@"X-Redwood-GSA-Device-Id"];
 		id luObj = hdrs[@"X-Apple-I-MD-LU"];
+		id srObj = hdrs[@"X-Apple-I-SRL-NO"];
 		if ([ciObj isKindOfClass:[NSString class]] && [(NSString *)ciObj length] > 0) {
 			gsaCi = (NSString *)ciObj;
 		}
@@ -9526,14 +9964,28 @@ rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, con
 		if ([luObj isKindOfClass:[NSString class]] && [(NSString *)luObj length] > 0) {
 			gsaLu = (NSString *)luObj;
 		}
+		if ([srObj isKindOfClass:[NSString class]] && [(NSString *)srObj length] > 0) {
+			gsaSr = (NSString *)srObj;
+		}
 	}
 	if (gsaCi == nil || gsaDevId == nil) {
 		(void)rw_get_cached_gsa_identity(&gsaCi, &gsaDevId, &gsaLu);
+	}
+	if (gsaSr == nil) {
+		gsaSr = rw_copy_cached_gsa_serial();
 	}
 	if (gsaCi.length > 0 && gsaDevId.length > 0) {
 		[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
 		[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
 		[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+		if (!isIcloud) {
+			if ([mreq valueForHTTPHeaderField:@"X-Apple-Client-App-Name"] == nil) {
+				[mreq setValue:@"akd" forHTTPHeaderField:@"X-Apple-Client-App-Name"];
+			}
+			if ([mreq valueForHTTPHeaderField:@"X-Apple-I-Client-Bundle-Id"] == nil) {
+				[mreq setValue:@"com.apple.akd" forHTTPHeaderField:@"X-Apple-I-Client-Bundle-Id"];
+			}
+		}
 		if (isIcloud) {
 			[mreq setValue:gsaDevId forHTTPHeaderField:@"Device-UDID"];
 			[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
@@ -9546,6 +9998,9 @@ rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, con
 		}
 		if (gsaLu.length > 0) {
 			[mreq setValue:gsaLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+		}
+		if (gsaSr.length > 0) {
+			[mreq setValue:gsaSr forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
 		}
 		if (!isIcloud || __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
 			rw_gsa_diag_append(hook_name, reqUrlStr.UTF8String, NULL, 0, 1);
@@ -9684,6 +10139,26 @@ hook_ak_add_prov_udid_hdr(id self, SEL _cmd)
 	}
 }
 
+static void (*orig_ak_add_device_serial_hdr)(id, SEL);
+static void
+hook_ak_add_device_serial_hdr(id self, SEL _cmd)
+{
+	if (orig_ak_add_device_serial_hdr != NULL) {
+		orig_ak_add_device_serial_hdr(self, _cmd);
+	}
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			(void)rw_get_cached_gsa_identity(NULL, NULL, NULL);
+			NSString *gsaSr = rw_copy_cached_gsa_serial();
+			if (gsaSr.length > 0) {
+				[mreq setValue:gsaSr forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+			}
+		}
+	}
+}
+
 static void
 rw_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)
 {
@@ -9755,6 +10230,12 @@ hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
 				    : [NSMutableDictionary dictionaryWithCapacity:8];
 				rw_dict_set_key_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
 				rw_dict_set_key_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
+				if (rw_dict_get_key_ci(mHdrs, @"X-Apple-Client-App-Name") == nil) {
+					rw_dict_set_key_ci(mHdrs, @"X-Apple-Client-App-Name", @"akd");
+				}
+				if (rw_dict_get_key_ci(mHdrs, @"X-Apple-I-Client-Bundle-Id") == nil) {
+					rw_dict_set_key_ci(mHdrs, @"X-Apple-I-Client-Bundle-Id", @"com.apple.akd");
+				}
 				if (mHdrs[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
 					rw_dict_set_key_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
 				}
@@ -10192,22 +10673,39 @@ rw_read_cached_nac_conf(rw_nac_signer_conf_t *out)
 
 	rw_nac_signer_conf_t parsed;
 	memset(&parsed, 0, sizeof(parsed));
-	int fd = rw_open_retry(RW_NAC_SIGNER_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
-	if (fd >= 0) {
-		struct stat st;
-		if (fstat(fd, &st) == 0 &&
-		    rw_nac_conf_validate_stat((uint32_t)st.st_mode, (uint32_t)st.st_uid, (int64_t)st.st_size)) {
-			char raw[RW_NAC_SIGNER_CONF_MAX_BYTES + 1];
-			ssize_t n;
-			do {
-				n = read(fd, raw, (size_t)RW_NAC_SIGNER_CONF_MAX_BYTES);
-			} while (n < 0 && errno == EINTR);
-			if (n > 0) {
-				raw[n] = '\0';
-				(void)rw_nac_signer_parse_conf(raw, (size_t)n, &parsed);
+	const char *conf_paths[3];
+	int conf_path_count = 0;
+	conf_paths[conf_path_count++] = RW_NAC_SIGNER_CONF_PATH;
+	char container_conf_path[1024];
+	const char *home = getenv("HOME");
+	if (home != NULL && home[0] == '/') {
+		(void)snprintf(container_conf_path, sizeof(container_conf_path),
+		    "%s/Library/Containers/com.apple.systempreferences.AppleIDSettings/Data/Library/Application Support/UniXNU/nac_signer.conf",
+		    home);
+		conf_paths[conf_path_count++] = container_conf_path;
+	}
+	conf_paths[conf_path_count++] = "/Library/Application Support/UniXNU/AppleAuthStore/nac_signer.conf";
+	for (int ci = 0; ci < conf_path_count; ci++) {
+		int fd = rw_open_retry(conf_paths[ci], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+		if (fd >= 0) {
+			struct stat st;
+			if (fstat(fd, &st) == 0 &&
+			    rw_nac_conf_validate_stat((uint32_t)st.st_mode, (uint32_t)st.st_uid, (int64_t)st.st_size)) {
+				char raw[RW_NAC_SIGNER_CONF_MAX_BYTES + 1];
+				ssize_t n;
+				do {
+					n = read(fd, raw, (size_t)RW_NAC_SIGNER_CONF_MAX_BYTES);
+				} while (n < 0 && errno == EINTR);
+				if (n > 0) {
+					raw[n] = '\0';
+					(void)rw_nac_signer_parse_conf(raw, (size_t)n, &parsed);
+				}
 			}
+			close(fd);
 		}
-		close(fd);
+		if (parsed.bridge_enabled || parsed.diag_enabled) {
+			break;
+		}
 	}
 
 	pthread_mutex_lock(&g_nac_conf_mu);
@@ -10940,6 +11438,7 @@ rw_align_aa_token_exchange_req(id reqObj, const char *hookTag)
 	id luObj = hdrs[@"X-Apple-I-MD-LU"];
 	id mdObj = hdrs[@"X-Apple-I-MD"];
 	id mdmObj = hdrs[@"X-Apple-I-MD-M"];
+	id srObj = hdrs[@"X-Apple-I-SRL-NO"];
 	if (![ciObj isKindOfClass:[NSString class]] || [(NSString *)ciObj length] == 0 ||
 	    ![didObj isKindOfClass:[NSString class]] || [(NSString *)didObj length] == 0) {
 		rw_gsa_diag_append(hookTag, reqUrlStr.UTF8String, NULL, 0, 0);
@@ -10968,6 +11467,9 @@ rw_align_aa_token_exchange_req(id reqObj, const char *hookTag)
 	    [mdmObj isKindOfClass:[NSString class]] && [(NSString *)mdmObj length] > 0) {
 		[mreq setValue:(NSString *)mdObj forHTTPHeaderField:@"X-Apple-MD"];
 		[mreq setValue:(NSString *)mdmObj forHTTPHeaderField:@"X-Apple-MD-M"];
+	}
+	if ([srObj isKindOfClass:[NSString class]] && [(NSString *)srObj length] > 0) {
+		[mreq setValue:(NSString *)srObj forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
 	}
 	rw_gsa_diag_append(hookTag, reqUrlStr.UTF8String, NULL, 0, 1);
 	return mreq;
@@ -11126,8 +11628,10 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 			NSString *gsaCi = nil;
 			NSString *gsaDevId = nil;
 			NSString *gsaLu = nil;
+			NSString *gsaSr = nil;
 			if (rw_get_cached_gsa_identity(&gsaCi, &gsaDevId, &gsaLu) &&
 			    gsaCi.length > 0 && gsaDevId.length > 0) {
+				gsaSr = rw_copy_cached_gsa_serial();
 				NSMutableDictionary *m = [hdrsIn isKindOfClass:[NSDictionary class]]
 				    ? [hdrsIn mutableCopy]
 				    : [NSMutableDictionary dictionaryWithCapacity:10];
@@ -11154,6 +11658,10 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 				if (gsaLu.length > 0) {
 					rw_dict_set_key_ci(m, @"X-Apple-I-MD-LU", gsaLu);
 				}
+				if (gsaSr.length > 0) {
+					rw_dict_set_key_ci(m, @"X-Apple-I-SRL-NO", gsaSr);
+					srlLen = (unsigned long)gsaSr.length;
+				}
 				if (rw_url_is_aa_token_exchange(urlCopy.UTF8String) ||
 				    __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
 					rw_gsa_diag_append("AAURLSessionCtx", urlCopy.UTF8String, NULL, 0, 1);
@@ -11167,6 +11675,12 @@ hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
 					    reqHasAuth, reqHasMd, hasImd, hasRinfo,
 					    hasNas, hasNasE, hadDevId, srlLen, reqBodyLen);
 					rw_aa_raw_diag_append("AATokenExchWire", wbuf);
+				}
+				if (rw_url_is_aa_token_exchange(urlCopy.UTF8String)) {
+					if (__atomic_fetch_add(&g_tok_exch_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+						rw_log("unixnu_auth[%s]: iCloud token exchange aligned (srl_len=%lu nas=%d nas_e=%d md=%d)\n",
+						    g_proc, srlLen, hasNas, hasNasE, hasImd);
+					}
 				}
 				cb(shouldRetry, [m copy]);
 				return;
@@ -12064,6 +12578,8 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_ak_add_device_udid_hdr, (IMP *)&orig_ak_add_device_udid_hdr) ? 1 : 0;
 		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader",
 		    false, (IMP)hook_ak_add_prov_udid_hdr, (IMP *)&orig_ak_add_prov_udid_hdr) ? 1 : 0;
+		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addDeviceSerialNumberHeader",
+		    false, (IMP)hook_ak_add_device_serial_hdr, (IMP *)&orig_ak_add_device_serial_hdr) ? 1 : 0;
 		if (rcnt > 0) {
 			done_req_ani = true;
 			rw_record_boot_hooks(RW_GRP_AK_REQ, rcnt);
@@ -12447,7 +12963,7 @@ rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHo
 
 	pthread_mutex_lock(&g_fp_enroll_trig_mu);
 	bool go = rw_fp_should_auto_enroll(
-	    g_is_appstored, loopback, armed, dsid, has_tok,
+	    (g_is_appstored || g_is_appstoreagent), loopback, armed, dsid, has_tok,
 	    g_fp_enroll_done_dsid, g_fp_enroll_last_dsid, now_ms, g_fp_enroll_last_ms);
 	if (go) {
 		g_fp_enroll_last_dsid = dsid;
@@ -12497,8 +13013,8 @@ rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHo
 				g_fp_enroll_done_dsid = dsid;
 				pthread_mutex_unlock(&g_fp_enroll_trig_mu);
 			}
-			rw_log("unixnu_auth[appstored]: zero-VM fp auto_enroll dsid=%llu pod=%.12s http=%ld bytes=%lu\n",
-			    (unsigned long long)dsid,
+			rw_log("unixnu_auth[%s]: zero-VM fp auto_enroll dsid=%llu pod=%.12s http=%ld bytes=%lu\n",
+			    g_proc, (unsigned long long)dsid,
 			    podCopy != nil ? podCopy.UTF8String : "default",
 			    status, (unsigned long)resp.length);
 		}
@@ -12508,7 +13024,8 @@ rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHo
 static void
 rw_dd_capture_request_headers(id req)
 {
-	if (!g_is_appstored || t_in_dd_fetch > 0 || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
+	if ((!g_is_appstored && !g_is_appstoreagent) || t_in_dd_fetch > 0 ||
+	    req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
 		return;
 	}
 	NSURLRequest *urlReq = (NSURLRequest *)req;
@@ -12695,7 +13212,7 @@ rw_dd_capture_request_headers(id req)
 static void
 rw_dd_capture_response_cookies(id result)
 {
-	if (!g_is_appstored || t_in_dd_fetch > 0 || result == nil) {
+	if ((!g_is_appstored && !g_is_appstoreagent) || t_in_dd_fetch > 0 || result == nil) {
 		return;
 	}
 	/* Capture final wire headers added by AMSURLSession _prepareRequest:logUUID: */
@@ -15893,9 +16410,13 @@ rw_apsd_load_p12_locked(void)
 	@autoreleasepool {
 		NSData *p12Data = [NSData dataWithBytes:p12_buf length:p12_len];
 		NSString *p12Pass = [NSString stringWithUTF8String:pass_clean];
-		NSDictionary *opts = @{
+		NSMutableDictionary *opts = [@{
 			(__bridge id)kSecImportExportPassphrase : (p12Pass != nil ? p12Pass : @""),
-		};
+		} mutableCopy];
+#if TARGET_OS_OSX
+		CFStringRef *mk = (CFStringRef *)dlsym(RTLD_DEFAULT, "kSecImportToMemoryOnly");
+		opts[(mk != NULL && *mk != NULL) ? (__bridge id)*mk : @"kSecImportToMemoryOnly"] = @YES;
+#endif
 		CFArrayRef items = NULL;
 		OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12Data,
 		    (__bridge CFDictionaryRef)opts, &items);
@@ -16857,8 +17378,20 @@ unixnu_apple_auth_store_init(void)
 	if (pn != NULL && *pn != '\0') {
 		strlcpy(g_proc, pn, sizeof(g_proc));
 	}
+	g_is_appstoreagent = (strcmp(g_proc, "appstoreagent") == 0);
+	if (strcmp(g_proc, "App Store") == 0 || strcmp(g_proc, "appstoreagent") == 0) {
+		strlcpy(g_proc, "AppStore", sizeof(g_proc));
+	} else if (strcmp(g_proc, "System Settings") == 0 ||
+	           strcmp(g_proc, "AppleIDSettings") == 0 ||
+	           strcmp(g_proc, "com.apple.iCloudHelper") == 0) {
+		strlcpy(g_proc, "Preferences", sizeof(g_proc));
+	}
 	g_store_verbose = rw_store_verbose_enabled(getenv("RW_STORE_VERBOSE"));
 	g_fp_force_probe = rw_store_force_fp_probe_enabled(getenv("RW_FAIRPLAYD_FORCE_PROBE"));
+	/* macOS App Store downloads need native fairplayd for Mac pkg decryption. */
+	if (g_is_appstoreagent) {
+		g_fp_force_probe = true;
+	}
 	rw_store_boot_summary_init(&g_boot_summary);
 	g_storefront = @DEFAULT_STOREFRONT;
 

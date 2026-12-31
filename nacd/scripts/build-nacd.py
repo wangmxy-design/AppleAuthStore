@@ -36,7 +36,7 @@ IOSSTORE_SOURCES = [
     'sap/sap_machine.cpp', 'sap/sap_prelinked.cpp', 'sap/sap_shims.cpp', 'sap/sap_util.cpp',
 ]
 
-TARGET = 'arm64-apple-ios27.0'
+TARGET = 'arm64-apple-macos15.0'
 
 
 def load_build_sapd_module():
@@ -151,7 +151,7 @@ def main() -> None:
 
     cache_dir = args.cache_dir.expanduser().resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
 
     build_sapd = load_build_sapd_module()
     unicorn_lib, unicorn_inc = build_sapd.ensure_unicorn_archive(

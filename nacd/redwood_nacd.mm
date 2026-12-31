@@ -36,6 +36,8 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <TargetConditionals.h>
 
 #include "assets/apfs.h"
 #include "assets/dyld_export.h"
@@ -118,6 +120,12 @@ constexpr uint64_t kApsdLoadBase = 0x0000'0004'0000'0000ULL;
 constexpr const char* kAlbertMacActivationUrl =
     "https://albert.apple.com/deviceservices/deviceActivation?device=MacOS";
 constexpr const char* kApnsP12Primary = "/private/var/db/unixnu-auth/apns_identity.p12";
+constexpr const char* kApnsPassPrimary = "/private/var/db/unixnu-auth/apns_identity.pass";
+#if TARGET_OS_OSX
+constexpr const char* kApnsDefaultPass = "unixnu-apns";
+#else
+constexpr const char* kApnsDefaultPass = "";
+#endif
 constexpr const char* kApnsP12FallbackDir = "/private/var/mobile/Library/ApplePushService";
 constexpr const char* kApnsP12Fallback = "/private/var/mobile/Library/ApplePushService/apns_identity.p12";
 constexpr const char* kApnsTokenPath = "/private/var/db/unixnu-auth/apns_token.txt";
@@ -288,9 +296,13 @@ bool validate_p12_with_security(const Bytes& p12_bytes, std::string_view passphr
         [[NSString alloc] initWithBytes:passphrase.data()
                                  length:passphrase.size()
                                encoding:NSUTF8StringEncoding];
-    NSDictionary* opts = @{
+    NSMutableDictionary* opts = [@{
       (__bridge id)kSecImportExportPassphrase : (passStr ?: @""),
-    };
+    } mutableCopy];
+#if TARGET_OS_OSX
+    CFStringRef* mk = reinterpret_cast<CFStringRef*>(dlsym(RTLD_DEFAULT, "kSecImportToMemoryOnly"));
+    opts[(mk && *mk) ? (__bridge id)*mk : @"kSecImportToMemoryOnly"] = @YES;
+#endif
     CFArrayRef items = nullptr;
     OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12Data,
                                   (__bridge CFDictionaryRef)opts, &items);
@@ -1553,7 +1565,12 @@ class NacDaemon {
 
     rw_apns::X509BasicInfo info{};
     std::string verr;
-    if (validate_p12_with_security(raw, "", info, &verr)) {
+    std::string pass = kApnsDefaultPass; Bytes pr;
+    if (read_file_bytes(kApnsPassPrimary, 256, pr)) {
+      pass.assign(pr.begin(), pr.end());
+      while (!pass.empty() && (pass.back()=='\n'||pass.back()=='\r'||pass.back()==' ')) pass.pop_back();
+    }
+    if (validate_p12_with_security(raw, pass, info, &verr)) {
       time_t now = std::time(nullptr);
       st.valid = (info.not_after > now);
       st.not_before = info.not_before;
@@ -1884,7 +1901,7 @@ class NacDaemon {
       // 7. Pack legacy PKCS#12 (PBE-SHA1-3DES + SHA-1 MAC, empty passphrase) & self-verify
       rw_apns::Bytes p12;
       bool packed = rw_apns::build_pkcs12_legacy_3des_sha1(
-          cert_der, priv_pkcs1, "", "Apple Push Services", p12);
+          cert_der, priv_pkcs1, kApnsDefaultPass, "Apple Push Services", p12);
       zero_priv();
       if (!packed || p12.empty()) {
         res.error = "PKCS#12 encoding failed";
@@ -1892,7 +1909,7 @@ class NacDaemon {
       }
 
       rw_apns::X509BasicInfo info{};
-      if (!validate_p12_with_security(p12, "", info, &res.error)) {
+      if (!validate_p12_with_security(p12, kApnsDefaultPass, info, &res.error)) {
         logf("ERROR  APNS self-verify failed: %s", res.error.c_str());
         return false;
       }
@@ -1902,17 +1919,23 @@ class NacDaemon {
       if (mkdir(kApnsP12FallbackDir, 0755) == 0) {
         (void)chown(kApnsP12FallbackDir, kMobileUid, kMobileGid);
       }
-      bool ok1 = write_file_atomic_owned(kApnsP12Primary, p12.data(), p12.size(),
-                                         0600, kMobileUid, kMobileGid);
-      bool ok2 = write_file_atomic_owned(kApnsP12Fallback, p12.data(), p12.size(),
-                                         0600, kMobileUid, kMobileGid);
+#if TARGET_OS_OSX
+      bool ok1 = write_file_atomic_owned(kApnsP12Primary, p12.data(), p12.size(), 0600, 0, 0);
+      bool ok2 = false;
+      if (ok1 && kApnsDefaultPass[0]) { std::string pl = std::string(kApnsDefaultPass) + "\n"; (void)write_file_atomic_owned(kApnsPassPrimary, pl.data(), pl.size(), 0600, 0, 0); }
+#else
+      bool ok1 = write_file_atomic_owned(kApnsP12Primary, p12.data(), p12.size(), 0600, kMobileUid, kMobileGid);
+      bool ok2 = write_file_atomic_owned(kApnsP12Fallback, p12.data(), p12.size(), 0600, kMobileUid, kMobileGid);
+#endif
       rw_apns::secure_zero(p12.data(), p12.size());
       if (!ok1 && !ok2) {
         res.error = "failed to write apns_identity.p12 (errno=" + std::to_string(errno) + ")";
         logf("ERROR  APNS %s", res.error.c_str());
         return false;
       }
+#if !TARGET_OS_OSX
       (void)unlink("/private/var/db/unixnu-auth/apns_identity.pass");
+#endif
       (void)unlink("/private/var/mobile/Library/ApplePushService/apns_identity.pass");
       (void)unlink(kApnsTokenPath);
 

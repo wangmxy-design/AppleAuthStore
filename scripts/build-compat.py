@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MOBILE_GESTALT_TBD = """--- !tapi-tbd
 tbd-version:     4
-targets:         [ arm64-ios, arm64e-ios ]
+targets:         [ arm64-macos, arm64e-macos ]
 install-name:    '/usr/lib/libMobileGestalt.dylib'
 exports:
-  - targets:         [ arm64-ios, arm64e-ios ]
+  - targets:         [ arm64-macos, arm64e-macos ]
     symbols:         [ _MGCopyAnswer, _MGGetBoolAnswer, _MGGetSInt32Answer, _MGGetSInt64Answer ]
 ...
 """
@@ -52,7 +52,7 @@ def main() -> None:
     if not src.is_file():
         raise SystemExit(f'Missing {src}')
 
-    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
     tbd = out / 'libMobileGestalt.tbd'
     tbd.write_text(MOBILE_GESTALT_TBD, encoding='utf-8')
     extra_tbds = [tbd]
@@ -74,10 +74,10 @@ def main() -> None:
         xpc_tbd.write_text(
             '--- !tapi-tbd\n'
             'tbd-version:     4\n'
-            'targets:         [ arm64-ios, arm64e-ios ]\n'
+            'targets:         [ arm64-macos, arm64e-macos ]\n'
             "install-name:    '/usr/lib/system/libxpc.dylib'\n"
             'exports:\n'
-            '  - targets:         [ arm64-ios, arm64e-ios ]\n'
+            '  - targets:         [ arm64-macos, arm64e-macos ]\n'
             f'    symbols:         [ {", ".join(xpc_spi_syms)} ]\n'
             '...\n',
             encoding='utf-8',
@@ -97,7 +97,7 @@ def main() -> None:
         '-Wno-unused-parameter', '-Wno-deprecated-declarations',
         '-fobjc-arc',
         '-Wl,-not_for_dyld_shared_cache',
-        '-install_name', '/usr/lib/libunixnu_apple_auth_store.dylib',
+        '-install_name', '/Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib',
         f'-I{ROOT / "anisetted"}',
         str(src), *(str(p) for p in extra_tbds),
         '-framework', 'Foundation',

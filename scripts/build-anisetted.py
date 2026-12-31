@@ -107,9 +107,9 @@ def build_mbedcrypto(work: Path, sdk: str, target: str, out_lib: Path, out_inc: 
         raise SystemExit(f'Unexpected mbedtls tarball layout in {src_root}')
     mbed_dir = subdirs[0]
 
-    clang = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'clang'], text=True).strip()
-    ar = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'ar'], text=True).strip()
-    ranlib = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'ranlib'], text=True).strip()
+    clang = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', 'clang'], text=True).strip()
+    ar = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', 'ar'], text=True).strip()
+    ranlib = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', 'ranlib'], text=True).strip()
 
     build_dir = work / 'mbedtls-build'
     gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
@@ -240,8 +240,8 @@ def main() -> None:
                         help='Cache directory for static dependencies')
     parser.add_argument('--output', type=Path, required=True,
                         help='Output path for unixnu-anisetted executable')
-    parser.add_argument('--target', default='arm64e-apple-ios27.0',
-                        help='Clang target triple (default: arm64e-apple-ios27.0)')
+    parser.add_argument('--target', default='arm64e-apple-macos15.0',
+                        help='Clang target triple (default: arm64e-apple-macos15.0)')
     parser.add_argument('--pagesize', type=int, default=16384, choices=(4096, 16384),
                         help='Code-signature page size in bytes (default: 16384)')
     parser.add_argument('--sign', action='store_true',
@@ -273,7 +273,7 @@ def main() -> None:
         if not p.is_file():
             raise SystemExit(f'Missing {p}')
 
-    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
     aa_lib, mbed_lib, aa_inc, mbed_inc = ensure_static_deps(
         args.cache_dir.expanduser().resolve(), sdk, args.target, patch_path
     )

@@ -565,6 +565,14 @@ rw_proc_is_store_proc(const char *proc)
 {
 	static const char *const k_procs[] = {
 		"AppStore",
+		"App Store",
+		"appstoreagent",
+		"storeuid",
+		"storekitagent",
+		"storeaccountd",
+		"storeassetd",
+		"storedownloadd",
+		"commerce",
 		"accountsd",
 		"appstored",
 		"amsaccountsd",
@@ -592,7 +600,16 @@ rw_proc_needs_kc_compat(const char *proc)
 		"accountsd",
 		"appleaccountd",
 		"AppStore",
+		"App Store",
+		"appstoreagent",
 		"Preferences",
+		"System Settings",
+		"AppleIDSettings",
+		"com.apple.iCloudHelper",
+		"storeuid",
+		"storekitagent",
+		"storeaccountd",
+		"commerce",
 		"Family",
 		"Setup",
 		"PurpleBuddy",
@@ -1346,6 +1363,8 @@ rw_renew_guard_is_interactive_client(const char *client_id)
 		return false;
 	}
 	return strcmp(client_id, "com.apple.Preferences") == 0 ||
+	       strcmp(client_id, "com.apple.systempreferences") == 0 ||
+	       strcmp(client_id, "com.apple.systempreferences.AppleIDSettings") == 0 ||
 	       strcmp(client_id, "com.apple.purplebuddy") == 0 ||
 	       strcmp(client_id, "com.apple.Setup") == 0;
 }
